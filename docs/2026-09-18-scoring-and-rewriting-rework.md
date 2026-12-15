@@ -272,6 +272,14 @@ Both came from the fixtures, not from re-reading the prompts.
 | Interface | Missing-keyword chips carry no importance badge, in the one place users pick priorities. |
 | Evals | Five fixtures cannot separate a small effect from noise. Nearer twenty would make prompt tuning measurable. |
 
+**Since closed (2026-12-14):** the rewriting section above records that Agent
+3's grammar rules were instructions with nothing measuring them. Every point
+now carries a 0–5 English-fluency grade, and points below target get one
+fact-locked rewrite — see
+`docs/2026-12-14-fluency-grading-and-variable-pricing.md`. Note it is a
+**separate axis**: the fluency grade does not feed the ATS score, so the first
+Scoring row above still stands exactly as written.
+
 ## Caveats
 
 Eval figures compare single runs; same-prompt variation is roughly ±0.12 on

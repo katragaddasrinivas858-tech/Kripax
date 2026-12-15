@@ -160,6 +160,21 @@ class TailoringSession(Base):
     # {bullet_id: question} asking the candidate for a number each still
     # unquantified bullet could carry. NULL for sessions from before it.
     quantify_prompts: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # {"points": {bullet_id: {"bullet_id", "grade_before", "grade_after",
+    # "target", "llm_band_before", "llm_band_after", "deductions_before",
+    # "deductions_after", "outcome", "shortfall_reason"}}, "polish":
+    # {"needed", "credits_charged", "skipped"}} from services/fluency_grader.
+    # An envelope rather than a flat {bullet_id: ...} map because the
+    # per-point records alone can't reconstruct what was actually billed:
+    # the polish charge is min(5, ceil(needed/4)) normally, but 0 when the
+    # user's balance couldn't cover it, so re-deriving it from "needed" at
+    # read time would report a charge that was never made. Keeping
+    # credits_charged alongside the grades keeps the billed fact where the
+    # grades are, and keeps the web app from duplicating the surcharge
+    # formula in TypeScript, where the two would drift. "skipped" is ""
+    # normally, or "insufficient_credits". NULL for sessions from before
+    # this was persisted.
+    fluency_grades: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # services/tailoring.tailor_fingerprint of this run's inputs. POST
     # /ai/tailor hands back a completed session with a matching fingerprint
     # instead of re-running — the model has no seed, so a re-run rewords.

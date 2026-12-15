@@ -11,7 +11,9 @@ from app.db.models import Resume, JobDescription, TailoringSession, PrepQuestion
 from app.core.security import get_current_user
 from app.core.rate_limit import ai_global_limit, limiter
 from app.core.usage import record_ai_usage
-from app.core.credits import spend_credits, refund_credits
+from app.core.credits import (
+    spend_credits, refund_credits, spend_extra_credits, refund_extra_credits, polish_surcharge,
+)
 from app.schemas.ai import (
     TailorRequest, TailorStartOut, PrepQuestionOut, PrepQuestionWithJdOut, PrepFollowupOut, AnalyzeRequest, AnalyzeOut,
     RewriteBulletRequest, RewriteBulletOut,
@@ -26,6 +28,7 @@ from app.services.tailoring import (
     build_single_bullet_system, tailor_fingerprint, _bullet_text,
 )
 from app.services.bullet_guard import guard_rewrite, missing_figure
+from app.services.fluency_grader import grade_and_uplift
 from app.services.plain_text import plain_deep, plain_text
 from app.services.prep_questions import (
     answer_followup_for_user, followups_by_question, latest_with_questions_per_jd, resume_fingerprint,
@@ -51,6 +54,14 @@ logger = logging.getLogger("app")
 # limit, 2026-12-08); its research is itself stored (company intel cache), so
 # re-parsing only re-rolled the same inputs.
 _MAX_CACHED_COMPANIES = 5
+
+# The single point id /ai/rewrite-bullet hands to grade_and_uplift. This
+# endpoint rewrites exactly one bullet per call — there is no résumé-wide id
+# scheme to reuse here the way tailoring.py's pipeline has one for every
+# point it grades — so a fixed placeholder id is all grade_and_uplift's
+# (bullet_id, text) shape needs; it never leaves this function and is never
+# persisted anywhere.
+_REWORD_POINT_ID = "bullet"
 
 
 def _company_slot(company_name: str | None) -> str | None:
@@ -248,6 +259,36 @@ async def _run_tailoring_background(
     routers/resumes.py.
     """
     async with AsyncSessionLocal() as session_db:
+        # How much polish was actually charged this run, so the except block
+        # below can give it back and the success path can record it. Starts
+        # at 0 (nothing charged) and is only ever raised by approve_uplift
+        # itself — never guessed at from result.fluency_grades["polish"]
+        # ["needed"], which is merely what grade_and_uplift asked for, not
+        # proof that spend_extra_credits actually took it.
+        charged_polish = 0
+
+        async def approve_uplift(n: int) -> bool:
+            nonlocal charged_polish
+            amount = polish_surcharge(n)
+            # session_db, not the request session POST /ai/tailor used: that
+            # session charged the base 10 credits and committed before this
+            # background task was even queued (the whole point of queuing —
+            # see this function's own docstring on Render's proxy timeout).
+            # It's long gone by the time this runs, so the surcharge has to
+            # ride whichever session is actually open right now.
+            if not await spend_extra_credits(session_db, user_id, amount, "tailor", email=user_email):
+                return False
+            # Commit before returning True: the uplift model call runs
+            # immediately after this callback returns, and an uncommitted
+            # deduction would hold the Subscription row's lock across that
+            # call — blocking every other paid request this user makes until
+            # it finishes. spend_credits's own docstring warns of exactly
+            # this ("commit it before a long model call ... or the row stays
+            # locked").
+            await session_db.commit()
+            charged_polish = amount
+            return True
+
         try:
             async with record_ai_usage(user_id, "tailor"):
                 result = await run_tailoring_pipeline(
@@ -260,6 +301,15 @@ async def _run_tailoring_background(
                     priority_skills=priority_skills,
                     cached_jd_analysis=cached_jd_analysis,
                     cached_semantic_verdicts=cached_semantic_verdicts,
+                    # action="tailor", not a new label: ENFORCED_ACTIONS is
+                    # `set(CREDIT_COSTS)` (credits.py), so a label absent from
+                    # CREDIT_COSTS would make _exempt() return True and the
+                    # surcharge would silently never be charged to anyone.
+                    # The polish isn't an independent action, it's more of
+                    # one tailor — billing it under "tailor" also keeps
+                    # Admin Analytics' grouping and record_ai_usage's nesting
+                    # correct for free.
+                    approve_uplift=approve_uplift,
                 )
         except Exception:
             logger.exception("Tailoring pipeline failed for session %s", session_id)
@@ -269,6 +319,14 @@ async def _run_tailoring_background(
             row = row_result.scalar_one_or_none()
             if row:
                 row.status = "failed"
+            # A surcharge taken but never delivered must come back too, or it
+            # is orphaned — spent, but refund_credits below cannot see it.
+            # refund_credits derives its amount from CREDIT_COSTS["tailor"],
+            # so it can only ever give back the base 10 and is structurally
+            # incapable of returning a variable surcharge; that's why this is
+            # a second, separate call rather than folded into one.
+            if charged_polish:
+                await refund_extra_credits(session_db, user_id, charged_polish, "tailor", email=user_email)
             # spend_credits already charged for this run before the background
             # job started — give it back since the pipeline never delivered a
             # tailored resume.
@@ -282,6 +340,40 @@ async def _run_tailoring_background(
         row = row_result.scalar_one_or_none()
         if not row:
             return  # session row is gone — nothing to update
+
+        # The pipeline leaves "credits_charged": 0 and "skipped": "" as
+        # placeholders (tailoring.py) — it is deliberately ignorant of
+        # credits, the same reason grade_and_uplift takes a callback instead
+        # of a price, so only this router, which actually ran approve_uplift
+        # and knows what it charged, can fill either in. {} means grading
+        # failed open (grade_and_uplift never raises, but a failure upstream
+        # of it can still leave this empty) — there is nothing to overwrite
+        # or to have charged, so it is persisted exactly as the pipeline left
+        # it rather than reaching into a "polish" key that doesn't exist.
+        fluency_grades = result.fluency_grades
+        # Shape-checked rather than merely truthy, and read with .get(): this
+        # runs on the SUCCESS path, outside the try above, so a KeyError here
+        # would escape _run_tailoring_background uncaught and leave the
+        # session "pending" forever on a run the user already paid for. The
+        # envelope's contract makes both keys present, but the cost of not
+        # trusting it is one isinstance and one .get(), against a failure
+        # mode that silently eats a paid tailor.
+        if isinstance(fluency_grades, dict) and isinstance(fluency_grades.get("polish"), dict):
+            polish = {**fluency_grades["polish"], "credits_charged": charged_polish}
+            # "insufficient_credits" means the polish was needed but nothing
+            # was charged for it — approve_uplift ran and spend_extra_credits
+            # returned False. Needed-and-charged and not-needed-at-all both
+            # leave this "". NOTE an account on UNLIMITED_CREDIT_EMAILS also
+            # lands in the needed-and-"charged" branch: spend_extra_credits
+            # returns True via _exempt without deducting, so charged_polish
+            # is non-zero and this record over-reports what it actually took.
+            # Cosmetic, and only ever for those QA accounts — a real user is
+            # never on that allowlist.
+            polish["skipped"] = (
+                "insufficient_credits" if polish.get("needed", 0) > 0 and charged_polish == 0 else ""
+            )
+            fluency_grades = {**fluency_grades, "polish": polish}
+
         row.ats_score = result.ats_score
         row.ats_score_before = result.ats_score_before
         row.matched_skills = result.matched_skills
@@ -294,6 +386,15 @@ async def _run_tailoring_background(
         row.reverted_bullets = result.reverted_bullets
         row.bullet_rationale = result.bullet_rationale
         row.quantify_prompts = result.quantify_prompts
+        # Not plain_deep'd, unlike tailored_content/ats_fixes above: this
+        # column holds grades (floats), counts and a handful of
+        # machine-vocabulary outcome strings ("already_at_target",
+        # "uplift_unaffordable", "insufficient_credits", ...) — never
+        # candidate-facing prose. PointGrade.as_dict() (fluency_grader.py)
+        # doesn't even include the one free-text field (`reasoning`) grading
+        # produces internally, so there is no keyboard-text/typography
+        # concern here for plain_deep to fix.
+        row.fluency_grades = fluency_grades
         row.score_verdicts = result.score_verdicts or None
         row.status = "completed"
 
@@ -561,15 +662,75 @@ async def rewrite_bullet(
             rewritten = await provider.complete(
                 system, user_msg, model_tier="premium", max_output_tokens=1200, call_name="rewrite_bullet"
             )
+            # Keyboard text (services/plain_text.py), then strip surrounding quotes
+            # if the model wrapped the output — curly ones are straight by now.
+            rewritten = plain_text(rewritten).strip().strip('"').strip("'").strip()
+
+            # Fluency grade-and-polish, run on the model's output BEFORE the fact-lock
+            # below, not after. guard_rewrite's own docstring is explicit that "the
+            # rewrite always comes back as written" (bullet_guard.py:151) — it only
+            # ever returns REASONS, it never edits rewritten itself. That means the
+            # fact lock has to run LAST, against the final text, or an uplift rewrite
+            # from grade_and_uplift would reach the candidate with no fact-lock
+            # coverage at all. One guard, run once, last, straight against
+            # body.bullet_text — the candidate's own words, the only baseline either
+            # check can trust — covers both the model's first draft and anything the
+            # polish pass changed afterward.
+            #
+            # keywords_by_id is deliberately None: that argument exists so an uplift
+            # can be reverted if it drops a JD phrase Agent 2 planted verbatim, but
+            # this endpoint has no Agent-2 mapping plan behind it — the request
+            # carries only free-text jd_context, never parsed keyword terms. The
+            # fluency keyword-loss guard is therefore a deliberate no-op on this
+            # path, not an oversight to "fix" later.
+            #
+            # Why spend_extra_credits above, not spend_credits: the base credit
+            # (charged up front, ~line 506) already bought a usable rewrite the
+            # candidate has in hand by this point. Failing the whole request with a
+            # 402 because the OPTIONAL polish is unaffordable would throw away work
+            # already paid for — so the polish is best-effort, and "can't afford it"
+            # just means "ship the rewrite as-is", exactly like declining any other
+            # optional add-on.
+            #
+            # No refund exists for that second credit, and none is added here: it
+            # buys an ATTEMPT at a polish, the same contract the tailor's own
+            # surcharge has. grade_and_uplift, grade_fluency and uplift_fluency are
+            # all documented best-effort and never raise (fluency_grader.py), so
+            # there is no exception path here for a refund to hang off — unlike the
+            # base credit's `except` block below, which already existed and is
+            # unchanged.
+            async def approve_uplift(n: int) -> bool:
+                if not await spend_extra_credits(db, uid, 1, "rewrite_bullet", email=user.get("email")):
+                    return False
+                # Commit before returning: the uplift model call runs next, and an
+                # uncommitted deduction would hold the Subscription row's lock across
+                # it — blocking this user's other paid requests. spend_credits's own
+                # docstring warns of exactly this. Committing here, nested inside
+                # record_ai_usage's block above, is safe: record_ai_usage opens its
+                # own session for telemetry (see its docstring) and never shares the
+                # caller's transaction, so this commit cannot interfere with what it
+                # is recording.
+                await db.commit()
+                return True
+
+            polished, grades = await grade_and_uplift(
+                [(_REWORD_POINT_ID, rewritten)], provider, None, approve_uplift,
+            )
+            rewritten = polished.get(_REWORD_POINT_ID, rewritten)
+            grade = grades.get(_REWORD_POINT_ID)
     except Exception:
         # spend_credits already charged above — give it back since no
-        # rewritten text was ever delivered.
+        # rewritten text was ever delivered. grade_and_uplift is documented
+        # never to raise (fluency_grader.py), so in practice this still only
+        # ever fires for the provider.complete call above — but folding the
+        # grading step into this same try/record_ai_usage block is deliberate,
+        # not incidental: an unexpected failure there means no usable rewrite
+        # ever reached the caller either, and should be refunded exactly the
+        # same way the model call's own failure is.
         await refund_credits(db, uid, "rewrite_bullet", email=user.get("email"))
         await db.commit()
         raise
-    # Keyboard text (services/plain_text.py), then strip surrounding quotes
-    # if the model wrapped the output — curly ones are straight by now.
-    rewritten = plain_text(rewritten).strip().strip('"').strip("'").strip()
+
     # Same deterministic fact-lock the pipeline applies to Agent 3: a rewrite
     # that invents a number, pads an ending or overruns comes back WITH the
     # reasons, and the review leaves it for the candidate to confirm.
@@ -581,7 +742,21 @@ async def rewrite_bullet(
         left_out = missing_figure(rewritten, figure)
         if left_out:
             reverted_reasons = [*reverted_reasons, f"leaves out your number: {', '.join(left_out)}"]
-    return RewriteBulletOut(rewritten_text=rewritten, reverted_reasons=reverted_reasons)
+    # reverted_reasons does NOT carry the fluency shortfall, deliberately.
+    # apps/web/components/builder/ReviewShell.tsx:224 does
+    # `setBulletDecision(key, flags.length > 0 ? "reject" : "accept")` —
+    # folding a fluency note into this array would silently un-tick points
+    # the fact-lock was perfectly happy with. A point that merely reads
+    # awkwardly is not a factual risk and must not be gated like one; the
+    # fluency_* fields below carry that information to the UI separately.
+    return RewriteBulletOut(
+        rewritten_text=rewritten,
+        reverted_reasons=reverted_reasons,
+        fluency_grade=(grade.grade_after if grade.grade_after is not None else grade.grade_before) if grade else None,
+        fluency_target=grade.target if grade else None,
+        fluency_outcome=grade.outcome if grade else "not_graded",
+        fluency_shortfall=grade.shortfall_reason if grade else "",
+    )
 
 
 @router.post("/restructure-notes", response_model=RestructureNotesOut)
@@ -902,6 +1077,10 @@ async def get_latest_session(
         "reverted_bullets": session.reverted_bullets or [],
         "bullet_rationale": session.bullet_rationale or {},
         "quantify_prompts": session.quantify_prompts or {},
+        # The fluency envelope: {"points": {bullet_id: ...}, "polish": {...}}.
+        # {} for every session tailored before migration 069, which the web
+        # app reads as "no grades, show nothing" rather than as an error.
+        "fluency_grades": session.fluency_grades or {},
     })
 
 
@@ -940,6 +1119,10 @@ async def get_session(session_id: uuid.UUID, user=Depends(get_current_user), db:
         "reverted_bullets": session.reverted_bullets or [],
         "bullet_rationale": session.bullet_rationale or {},
         "quantify_prompts": session.quantify_prompts or {},
+        # The fluency envelope: {"points": {bullet_id: ...}, "polish": {...}}.
+        # {} for every session tailored before migration 069, which the web
+        # app reads as "no grades, show nothing" rather than as an error.
+        "fluency_grades": session.fluency_grades or {},
     })
 
 

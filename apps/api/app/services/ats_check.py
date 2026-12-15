@@ -28,6 +28,7 @@ from app.services.plain_text import plain_deep
 from app.services.phone import tidy_phone
 from app.services.resume_dates import is_present, is_standard_date, tidy_resume_dates
 from app.services.rich_text import strip_inline_tags
+from app.services.prose_patterns import _FIRST_PERSON, _PASSIVE, _POINT_LABEL, _WEAK_OPENERS, _first_word
 
 # Section → the headings a parser recognises for it (the reference's
 # "use one of these" column). Every template prints one of these; the check
@@ -71,20 +72,9 @@ _FILLER = re.compile(r"\b(responsible for|duties included|tasked with|worked on 
 _BARE_GRADE = re.compile(r"^\s*\d+(\.\d+)?\s*$")
 
 # ── Résumé quality (the reference's Part B "Impact", "Writing", "Length") ──
-# Openers that say someone was near the work rather than what they did.
-_WEAK_OPENERS = frozenset({
-    "helped", "assisted", "worked", "participated", "involved", "handled",
-    "did", "made", "got", "was", "were", "am", "is", "responsible", "tasked",
-    "duties", "various", "tried", "attempted",
-})
-# "was developed", "were migrated", "is maintained": the doer drops out.
-_PASSIVE = re.compile(
-    r"\b(?:was|were|been|being|is|are|got)\s+(?:\w+ly\s+)?"
-    r"(?!(?:responsible|involved|based|able|tasked|required|expected|located|interested|skilled|experienced)\b)"
-    r"(\w+ed|built|done|made|run|given|taken|written|shown|chosen|sent|held|kept)\b",
-    re.I,
-)
-_FIRST_PERSON = re.compile(r"(?<![\w.])I(?![\w.])|(?i:\b(?:me|my|mine|myself)\b)")
+# _WEAK_OPENERS, _PASSIVE and _FIRST_PERSON live in prose_patterns.py now,
+# shared verbatim with fluency_grader.py so the two checkers never drift on
+# what counts as a weak opener, passive voice, or first-person leakage.
 # Words the checker tools flag: claims anyone can make, shown by nothing.
 _BUZZWORDS = re.compile(
     r"\b(hard[- ]?working|go[- ]getter|think(?:ing)? outside the box|synerg(?:y|ies|ize|ise)"
@@ -109,8 +99,7 @@ MIN_BULLET_WORDS = 4
 MAX_LISTED_PER_CHECK = 3
 # Pages: one for a student or fresher, two at most otherwise.
 MAX_PAGES = {"student": 1, "professional": 2}
-# A label in front of a point: one to three capitalised words and a colon.
-_POINT_LABEL = re.compile(r"^\s*[A-Z][A-Za-z&/]*(?:\s+[A-Za-z&/]+){0,2}\s*:\s+(?=\S)")
+# _POINT_LABEL now lives in prose_patterns.py (see import above).
 
 
 @dataclass
@@ -267,11 +256,6 @@ def _points(content: dict) -> list[tuple[str, str]]:
     # résumés, label-style CVs) is judged on what follows its label.
     out = [(f, _POINT_LABEL.sub("", t, count=1)) for f, t in out]
     return [(f, t) for f, t in out if t]
-
-
-def _first_word(text: str) -> str:
-    words = text.split()
-    return re.sub(r"[^a-z]", "", words[0].lower()) if words else ""
 
 
 def _quality_findings(content: dict, page_count: int | None, template_id: str | None) -> list[Finding]:

@@ -26,6 +26,11 @@ type Provenance = "reworded" | "adds_terms" | "ai" | "profile" | "unchanged";
  * the candidate's own number in. */
 export type PointBusy = "rewrite" | "humanize" | "number" | null;
 
+/** The quiet, informational copy for one point's fluency note: `outcome`
+ * drives presentation (the Sparkle icon on "reached_target"), `note` is the
+ * sentence to show. */
+export type FluencyNote = { outcome: string; note: string };
+
 /** The question for a point that carries no number yet, or undefined. Asked
  * on the card so the figure comes from the candidate — never assumed. */
 export function numberQuestion(
@@ -161,6 +166,8 @@ export function PointsLedger({
   busy,
   rewriteErrors,
   revertedReasons,
+  fluencyNotes,
+  polish,
   questions,
   fixBusy,
   fixErrors,
@@ -223,6 +230,22 @@ export function PointsLedger({
   rewriteErrors?: Record<string, string>;
   /** Fact-lock flags from an inline Rewrite/Humanize, by change key. */
   revertedReasons?: Record<string, string[]>;
+  /** This run's fluency-polish note per point, by review key (see
+   * fluencyNoteFor) - a different concern from revertedReasons above, and
+   * shown alongside it, never in place of it. */
+  fluencyNotes?: Record<string, FluencyNote>;
+  /** What the run's fluency polish cost, from the session's fluency_grades
+   * envelope. Undefined (pre-feature sessions) and `needed === 0` both
+   * render nothing. `author_band`/`resume_target`/`mode` are absent on
+   * sessions tailored before the match/lift split shipped. */
+  polish?: {
+    needed: number;
+    credits_charged: number;
+    skipped: string;
+    author_band?: number | null;
+    resume_target?: number;
+    mode?: string;
+  };
   /** A question asking for the real figure, by review key (rewrites) or
    * `fix:${id}` (AI-written points) — the run's quantify prompts. */
   questions?: Record<string, string>;
@@ -341,6 +364,7 @@ export function PointsLedger({
       )}
     />
   );
+  const modeLine = polish ? polishModeLine(polish.mode, polish.author_band) : null;
   // The pipeline's flags, by review key; an inline Rewrite's own flags win.
   const flags: Record<string, string[]> = Object.fromEntries(reverted.map((r) => [r.bullet_id, r.reasons]));
   const flaggedKeys = new Set(
@@ -363,6 +387,7 @@ export function PointsLedger({
       busy={busy?.[change.key] ?? null}
       error={rewriteErrors?.[change.key]}
       flags={revertedReasons?.[change.key] ?? flags[change.key]}
+      fluencyNote={fluencyNotes?.[change.key]}
       onToggle={(on) => onDecide(change.key, on ? "accept" : "reject")}
       onRewrite={(m) => onRewrite(change, m)}
       onEdit={(t) => onEdit(change, t)}
@@ -423,6 +448,26 @@ export function PointsLedger({
           </button>
         </div>
       </div>
+
+      {polish && polish.needed > 0 && (
+        <p
+          data-testid="fluency-polish-summary"
+          className="rounded-xl bg-surface-container px-sm py-xs text-caption text-on-surface-variant"
+        >
+          {polish.skipped === "insufficient_credits"
+            ? polishSkippedLine(polish.needed)
+            : polishedLine(polish.needed, polish.credits_charged)}
+        </p>
+      )}
+
+      {polish && polish.needed > 0 && modeLine && (
+        <p
+          data-testid="fluency-polish-mode"
+          className="rounded-xl bg-surface-container px-sm py-xs text-caption text-on-surface-variant"
+        >
+          {modeLine}
+        </p>
+      )}
 
       {waiting > 0 && (
         <button
@@ -552,6 +597,84 @@ export function confirmLine(n: number): string {
   return n === 1
     ? "1 AI-written point needs your confirmation"
     : `${n} AI-written points need your confirmation`;
+}
+
+/** The billing receipt for the run's fluency polish: what it raised and
+ * what it cost. Shown only when `needed > 0` (PointsLedger). */
+export function polishedLine(needed: number, creditsCharged: number): string {
+  const points = needed === 1 ? "1 point" : `${needed} points`;
+  const credits = creditsCharged === 1 ? "1 credit" : `${creditsCharged} credits`;
+  return `Polished ${points} for better English (+${credits}).`;
+}
+
+/** The same receipt when the polish was priced out — nothing was charged,
+ * so the points below-target stay as the pipeline first wrote them. */
+export function polishSkippedLine(needed: number): string {
+  return needed === 1
+    ? "1 point could read better - not enough credits to polish it."
+    : `${needed} points could read better - not enough credits to polish them.`;
+}
+
+/** What the run's polish target means for this résumé: every point was
+ * matched to the candidate's own English level, or raised to a fixed floor
+ * because that level was below it (or never judged). `undefined` mode
+ * (pre-this-change sessions) renders nothing - the caller shows no line.
+ * A missing `authorBand` is never printed as a band of 0 - that would claim
+ * a judgement the grader never made. */
+export function polishModeLine(
+  mode: string | undefined,
+  authorBand: number | null | undefined,
+): string | null {
+  const band = typeof authorBand === "number" ? authorBand : null;
+  if (mode === "match" && band !== null) {
+    return `Matched to your own English (band ${band.toFixed(1)} of 5).`;
+  }
+  if (mode === "lift") {
+    return band !== null
+      ? `Your résumé graded ${band.toFixed(1)} of 5 - every point was raised to 3.5.`
+      : "Every point was raised to a minimum standard of English.";
+  }
+  return null;
+}
+
+/** Why a shortfall remains, named from the uplift model's own structural
+ * read — never invented, never a generic "try again". "" (the model made
+ * no change and gave no reason) falls back to a plain readability note. */
+const SHORTFALL_REASON_LABEL: Record<string, string> = {
+  no_object: "it doesn't say what the work was on",
+  no_scope: "it doesn't say the scope",
+  no_outcome: "it doesn't say the outcome",
+  no_method: "it doesn't say how it was done",
+  fragment: "it reads as a sentence fragment",
+  insufficient_detail: "it needs more detail to read well",
+};
+
+/** The quiet per-point fluency note (b): a win named ("Polished for
+ * fluency.") so the bill above reads as earned, or a neutral line naming
+ * what still falls short. `undefined` for every outcome that needs no
+ * comment - already at target, no room to chase, never graded, or reverted
+ * for losing a keyword (see PointGrade.outcome). */
+export function fluencyNoteFor(
+  grade: { outcome: string; shortfall_reason: string } | undefined,
+): FluencyNote | undefined {
+  if (!grade) return undefined;
+  if (grade.outcome === "reached_target") {
+    return { outcome: grade.outcome, note: "Polished for fluency." };
+  }
+  if (grade.outcome === "shortfall") {
+    const reason = SHORTFALL_REASON_LABEL[grade.shortfall_reason];
+    return {
+      outcome: grade.outcome,
+      note: reason ? `Still reads below target - ${reason}.` : "Still reads below target for English fluency.",
+    };
+  }
+  if (grade.outcome === "uplift_unaffordable") {
+    return {
+      outcome: grade.outcome,
+      note: "This point could read better, but there weren't enough credits to polish it.",
+    };
+  }
+  return undefined;
 }
 
 const IMPACT_HINT =
@@ -782,6 +905,7 @@ function ChangeCard({
   busy,
   error,
   flags,
+  fluencyNote,
   question,
   onToggle,
   onRewrite,
@@ -800,8 +924,13 @@ function ChangeCard({
   on: boolean;
   busy: PointBusy;
   error?: string;
-  /** What the candidate should confirm before keeping this rewrite. */
+  /** What the candidate should confirm before keeping this rewrite. A
+   * truth-claim the fact-lock raised - never the same concern as
+   * fluencyNote below, so both can show on one card. */
   flags?: string[];
+  /** This run's fluency-polish note for this point (fluencyNoteFor) -
+   * informational only, nothing here needs confirming. */
+  fluencyNote?: FluencyNote;
   /** Asks for the real figure when the point carries none. */
   question?: string;
   onToggle: (on: boolean) => void;
@@ -889,6 +1018,18 @@ function ChangeCard({
           <span>
             Check before you keep this - it {flags!.join("; ")}. Only switch it on if that&apos;s true.
           </span>
+        </p>
+      )}
+
+      {fluencyNote && (
+        <p
+          data-testid={`fluency-note-${change.key}`}
+          className="flex items-start gap-xs rounded-xl bg-surface-container px-sm py-xs text-caption text-on-surface-variant"
+        >
+          {fluencyNote.outcome === "reached_target" && (
+            <Sparkle size={14} weight="fill" className="mt-0.5 shrink-0 text-tertiary" />
+          )}
+          <span>{fluencyNote.note}</span>
         </p>
       )}
 

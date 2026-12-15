@@ -15,6 +15,7 @@ The first-touch insert and the period refill are conditional the same way.
 tests/test_credits_concurrency.py proves this against a real Postgres.
 """
 import logging
+import math
 from datetime import timedelta
 
 from fastapi import HTTPException
@@ -348,6 +349,105 @@ async def refund_credits(db: AsyncSession, user_id, action: str, email: str | No
         .values(
             credits_remaining=func.least(
                 Subscription.credits_remaining + cost, Subscription.credits_allotment
+            )
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
+POLISH_SURCHARGE_MAX = 5
+POLISH_POINTS_PER_CREDIT = 4
+
+
+def polish_surcharge(points_below_target: int) -> int:
+    """Credits the fluency polish costs for *points_below_target* points.
+
+    Pure arithmetic, no I/O — the caller already knows how far a draft sits
+    below its fluency target before it decides whether to spend anything.
+    One credit buys POLISH_POINTS_PER_CREDIT points of polish, rounded up so
+    a partial point still costs a whole credit, and the total is capped at
+    POLISH_SURCHARGE_MAX so a very rough draft can't run away to an
+    unbounded bill."""
+    if points_below_target <= 0:
+        return 0
+    return min(POLISH_SURCHARGE_MAX, math.ceil(points_below_target / POLISH_POINTS_PER_CREDIT))
+
+
+# No new CREDIT_COSTS key for the polish surcharge. ENFORCED_ACTIONS is
+# `set(CREDIT_COSTS)` (above), so adding one would make the polish an
+# action in its own right — independently spendable, with its own 402
+# message and its own row in Admin's Analytics. It isn't: it's more of
+# whichever action already paid the base cost. Callers pass the base
+# action's own name ("tailor" or "rewrite_bullet", both already priced),
+# so `_exempt` still says no and the surcharge is charged exactly like the
+# rest of that action's cost.
+async def spend_extra_credits(db: AsyncSession, user_id, amount: int, action: str,
+                              email: str | None = None) -> bool:
+    """Take *amount* MORE credits for an action already charged its base cost.
+
+    For add-on work a caller decides to do only sometimes (the fluency
+    polish, priced by how far short a draft fell) — spend_credits already
+    ran for the base action, so the subscription row exists. True if the
+    extra was taken; False if the balance couldn't cover it — this never
+    raises 402, because the add-on is optional: a caller that gets False
+    just skips the extra work and ships the base result it already paid for.
+
+    Deliberately does NOT call resolve_subscription. The base spend already
+    created the row (or this call has no business running before it did),
+    and an optional add-on must never have the side effect of creating a
+    subscription on its own. If somehow there's no row, the UPDATE below
+    matches nothing, `taken` is None, and this returns False — safe by
+    construction, no separate check needed.
+
+    Same atomic single-UPDATE shape as spend_credits, for the same reason:
+    only one caller's UPDATE can win the row lock, so two simultaneous
+    extras can't both take credits that aren't there.
+    """
+    if amount <= 0:
+        return True
+    if _exempt(action, amount, email):
+        return True
+
+    taken = (
+        await db.execute(
+            update(Subscription)
+            .where(
+                Subscription.user_id == user_id,
+                Subscription.status == "active",
+                Subscription.credits_remaining >= amount,
+            )
+            .values(credits_remaining=Subscription.credits_remaining - amount)
+            .returning(Subscription.id)
+            .execution_options(synchronize_session=False)
+        )
+    ).first()
+    return taken is not None
+
+
+async def refund_extra_credits(db: AsyncSession, user_id, amount: int, action: str,
+                               email: str | None = None) -> None:
+    """Give back a surcharge when the work it bought later failed.
+
+    Mirrors refund_credits's cap at credits_allotment, for the same reason:
+    repeated refunds (retries, races) can't drift a balance above the
+    plan's actual grant.
+
+    Deliberately does NOT call mark_run_failed. The caller's own
+    refund_credits for the base action already called it, and mark_run_failed
+    pops its run id — a second call here would be a no-op at best. This
+    surcharge never opened its own record_ai_usage block (it rides on the
+    base action's), so it has no ai_runs row of its own to flip to failed.
+    """
+    if amount <= 0:
+        return
+    if _is_unlimited_credit_email(email):
+        return
+    await db.execute(
+        update(Subscription)
+        .where(Subscription.user_id == user_id)
+        .values(
+            credits_remaining=func.least(
+                Subscription.credits_remaining + amount, Subscription.credits_allotment
             )
         )
         .execution_options(synchronize_session=False)

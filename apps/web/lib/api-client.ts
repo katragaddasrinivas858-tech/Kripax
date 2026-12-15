@@ -264,6 +264,59 @@ export interface RevertedBullet {
   rejected_text: string;
 }
 
+/** One point's English-fluency grade, before and after the pipeline's
+ * "polish" uplift step. `grade_before`/`grade_after`/`llm_band_*` are null
+ * when that half was never judged — a different fact from a grade of 0, so
+ * never render null as 0. See apps/api/app/services/fluency_grader.py
+ * (PointGrade). */
+export interface PointGrade {
+  bullet_id: string;
+  grade_before: number | null;
+  grade_after: number | null;
+  target: number;
+  llm_band_before: number | null;
+  llm_band_after: number | null;
+  deductions_before: Record<string, number>;
+  deductions_after: Record<string, number>;
+  outcome:
+    | "already_at_target"
+    | "no_headroom"
+    | "reached_target"
+    | "shortfall"
+    | "reverted_keyword_loss"
+    | "not_graded"
+    | "uplift_unaffordable";
+  shortfall_reason: string;
+}
+
+/** The run's fluency grading, keyed by bullet id, plus what polishing the
+ * below-target ones cost. The whole field is `{}` or absent on sessions
+ * tailored before this shipped. */
+export interface FluencyGrades {
+  points: Record<string, PointGrade>;
+  polish: {
+    /** How many points needed polishing. */
+    needed: number;
+    /** What was actually charged — 0 if the user couldn't afford it. */
+    credits_charged: number;
+    /** "" or "insufficient_credits". */
+    skipped: string;
+    /** The candidate's own English-fluency level, graded from their original
+     * bullets, 0-5. Null when that grading failed open — a different fact
+     * from a band of 0, so never render null as 0. Absent on sessions from
+     * before this was added. */
+    author_band?: number | null;
+    /** The single level every point was written to. Absent on sessions from
+     * before this was added. */
+    resume_target?: number;
+    /** "match" (every point targets the author's own band) or "lift" (every
+     * point was raised to a fixed floor, because the author's band was below
+     * it, or because author grading failed open). Absent on sessions from
+     * before this was added. */
+    mode?: string;
+  };
+}
+
 /** A rework of the summary on the review card (see apiClient.writeSummary). */
 export type SummaryRework = {
   mode: "humanize" | "custom";
@@ -654,10 +707,24 @@ export const apiClient = {
     field?: "bullet" | "summary";
     /** Non-empty when the server's fact-lock rejected the model's rewrite, in
      * which case rewritten_text is the ORIGINAL, unchanged. */
-  }): Promise<{ rewritten_text: string; reverted_reasons?: string[] }> =>
-    request<{ rewritten_text: string; reverted_reasons?: string[] }>(
-      "POST", "/ai/rewrite-bullet", payload,
-    ),
+  }): Promise<{
+    rewritten_text: string;
+    reverted_reasons?: string[];
+    /** The rewrite's fluency grade (after, if it was polished — else
+     * before), null when never judged. */
+    fluency_grade?: number | null;
+    fluency_target?: number | null;
+    fluency_outcome?: string;
+    fluency_shortfall?: string;
+  }> =>
+    request<{
+      rewritten_text: string;
+      reverted_reasons?: string[];
+      fluency_grade?: number | null;
+      fluency_target?: number | null;
+      fluency_outcome?: string;
+      fluency_shortfall?: string;
+    }>("POST", "/ai/rewrite-bullet", payload),
 
   /** The notes canvas: tidies what the user typed into résumé points, each
    * tagged with a section (see lib/misc-points). Spends a credit; saves
@@ -740,6 +807,9 @@ export const apiClient = {
     /** The score before tailoring ran; `ats_score` is the after. Null on
      * sessions tailored before it was recorded. */
     ats_score_before?: number | null;
+    /** This run's English-fluency grading and what polishing below-target
+     * points cost. `{}` or absent on sessions tailored before it shipped. */
+    fluency_grades?: FluencyGrades;
   }> => request("GET", `/ai/sessions/${sessionId}`),
 
   // Pure re-score of a completed session's résumé with a chosen subset of its

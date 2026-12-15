@@ -185,7 +185,34 @@ class RewriteBulletOut(BaseModel):
     # the original lacks, an invented ending, over the word limit…).
     # rewritten_text is still the new wording; the UI shows these reasons so
     # the candidate decides whether to keep it. Name kept for compatibility.
+    #
+    # Deliberately NOT extended with fluency information: see fluency_grade/
+    # fluency_outcome/fluency_shortfall below. A fluency shortfall is not a
+    # factual risk and must not be folded into the same array the UI uses to
+    # decide accept/reject.
     reverted_reasons: list[str] = []
+    # The four fields below describe fluency_grader.grade_and_uplift's verdict
+    # on the FINAL text returned above (after any uplift it bought). All four
+    # default so existing clients — which don't read them — are unaffected.
+    #
+    # The final 0-5 grade: grade_after when an uplift ran, else grade_before.
+    # None only when the point was never graded at all (outcome
+    # "not_graded" — the grader's response omitted this point); see
+    # PointGrade's own docstring for why None and 0.0 are different facts.
+    fluency_grade: float | None = None
+    # The grade this point needed to clear — fluency_grader.target_for()'s
+    # output. None alongside fluency_grade when ungraded.
+    fluency_target: float | None = None
+    # PointGrade.outcome verbatim ("already_at_target", "no_headroom",
+    # "reached_target", "shortfall", "reverted_keyword_loss", "not_graded",
+    # "uplift_unaffordable"). "" only when grading was never attempted at all
+    # (should not happen on this path; kept as the Pydantic default rather
+    # than Optional so the field is always a string for the UI to switch on).
+    fluency_outcome: str = ""
+    # Why the point fell short of its target, if it did — PointGrade.
+    # shortfall_reason verbatim. "" when the point met its target or was
+    # never graded.
+    fluency_shortfall: str = ""
 
 
 class RestructureNotesRequest(BaseModel):

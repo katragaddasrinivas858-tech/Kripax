@@ -13,6 +13,7 @@ from sqlalchemy import select
 
 from app.core.credits import (
     resolve_subscription, spend_credits, refund_credits, subscription_public,
+    spend_extra_credits, refund_extra_credits, polish_surcharge,
     CREDIT_COSTS, PLAN_CREDITS, BILLING_PERIOD,
 )
 from app.core.config import settings
@@ -208,6 +209,81 @@ async def test_refund_caps_at_allotment(pg_session):
     user = await _seed(pg_session, plan="premium", credits_remaining=595, credits_allotment=600)
     async with pg_session() as s:
         await refund_credits(s, user, "tailor")  # tailor costs 10 — would overshoot to 605
+        await s.commit()
+    assert (await _row(pg_session, user)).credits_remaining == 600
+
+
+@pytest.mark.parametrize("points,expected", [
+    (0, 0), (-1, 0), (1, 1), (4, 1), (5, 2), (8, 2), (16, 4), (17, 5), (100, 5),
+])
+def test_polish_surcharge_boundaries(points, expected):
+    assert polish_surcharge(points) == expected
+
+
+async def _spend_extra(Session, user, amount, action, email=None):
+    async with Session() as s:
+        taken = await spend_extra_credits(s, user, amount, action, email=email)
+        await s.commit()
+        return taken
+
+
+async def test_spend_extra_takes_the_amount(pg_session):
+    user = await _seed(pg_session, credits_remaining=20)
+    taken = await _spend_extra(pg_session, user, 3, "tailor")
+    assert taken is True
+    assert (await _row(pg_session, user)).credits_remaining == 17
+
+
+async def test_spend_extra_refused_on_a_short_balance_leaves_it_untouched(pg_session):
+    user = await _seed(pg_session, credits_remaining=2)
+    taken = await _spend_extra(pg_session, user, 3, "tailor")
+    assert taken is False
+    assert (await _row(pg_session, user)).credits_remaining == 2
+
+
+async def test_spend_extra_can_take_the_exact_remaining_balance(pg_session):
+    user = await _seed(pg_session, credits_remaining=3)
+    taken = await _spend_extra(pg_session, user, 3, "tailor")
+    assert taken is True
+    assert (await _row(pg_session, user)).credits_remaining == 0
+
+
+async def test_spend_extra_of_zero_charges_nothing(pg_session):
+    user = await _seed(pg_session, credits_remaining=5)
+    taken = await _spend_extra(pg_session, user, 0, "tailor")
+    assert taken is True
+    assert (await _row(pg_session, user)).credits_remaining == 5
+
+
+async def test_spend_extra_is_a_noop_for_unlimited_credit_email(pg_session, monkeypatch):
+    monkeypatch.setattr(settings, "unlimited_credit_emails", "qa@example.com")
+    user = await _seed(pg_session, credits_remaining=0)
+    taken = await _spend_extra(pg_session, user, 5, "tailor", email="qa@example.com")
+    assert taken is True
+    assert (await _row(pg_session, user)).credits_remaining == 0
+
+
+async def test_spend_extra_with_no_subscription_row_returns_false(pg_session):
+    user = uuid.uuid4()
+    taken = await _spend_extra(pg_session, user, 2, "tailor")
+    assert taken is False
+    async with pg_session() as s:
+        rows = (await s.execute(select(Subscription).where(Subscription.user_id == user))).scalars().all()
+    assert rows == []  # spend_extra_credits never creates a row on its own
+
+
+async def test_refund_extra_gives_the_amount_back(pg_session):
+    user = await _seed(pg_session, credits_remaining=10)
+    async with pg_session() as s:
+        await refund_extra_credits(s, user, 3, "tailor")
+        await s.commit()
+    assert (await _row(pg_session, user)).credits_remaining == 13
+
+
+async def test_refund_extra_caps_at_allotment(pg_session):
+    user = await _seed(pg_session, plan="premium", credits_remaining=598, credits_allotment=600)
+    async with pg_session() as s:
+        await refund_extra_credits(s, user, 5, "tailor")
         await s.commit()
     assert (await _row(pg_session, user)).credits_remaining == 600
 

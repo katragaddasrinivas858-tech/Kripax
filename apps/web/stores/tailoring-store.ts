@@ -1,7 +1,7 @@
 import { skillKey, uniqueSkills } from "@/lib/skill-identity";
 import { create } from "zustand";
 import { isResumeLimitCancelled } from "@/stores/resume-limit-store";
-import { apiClient, type AtsFix, type RevertedBullet, type BulletRationale, type SummaryRework, type PointTarget } from "@/lib/api-client";
+import { apiClient, type AtsFix, type RevertedBullet, type BulletRationale, type FluencyGrades, type SummaryRework, type PointTarget } from "@/lib/api-client";
 import { queryClient } from "@/lib/query-client";
 import { useResumeStore } from "@/stores/resume-store";
 import type { ResumeContent, WorkProject } from "@career-copilot/types";
@@ -682,6 +682,10 @@ interface TailoringState {
    * one, keyed by bullet id. The AI may never invent a figure; this is how
    * the résumé gets quantified with real ones. */
   quantifyPrompts: Record<string, string>;
+  /** This run's English-fluency grading (by bullet id) and what polishing
+   * below-target points cost. `{}` on sessions tailored before it shipped,
+   * or on sessions from before this field was added to the store. */
+  fluencyGrades: Partial<FluencyGrades>;
   // Running JD match score for the résumé with the current picks, to one
   // decimal — pure server re-score (POST /ai/project-score), null until
   // computed. Every kept point moves it (services/ats.with_evidence).
@@ -811,6 +815,7 @@ export const useTailoringStore = create<TailoringState>((set, get) => ({
   revertedBullets: [],
   bulletRationale: {},
   quantifyPrompts: {},
+  fluencyGrades: {},
   atsScoreBefore: null,
   projectedScoreStale: false,
   fixDeltas: {},
@@ -1190,6 +1195,7 @@ export const useTailoringStore = create<TailoringState>((set, get) => ({
   revertedBullets: [],
   bulletRationale: {},
   quantifyPrompts: {},
+  fluencyGrades: {},
   atsScoreBefore: null,
   projectedScoreStale: false,
   fixDeltas: {},
@@ -1348,6 +1354,7 @@ export const useTailoringStore = create<TailoringState>((set, get) => ({
           revertedBullets: session.reverted_bullets ?? [],
           bulletRationale: session.bullet_rationale ?? {},
           quantifyPrompts: session.quantify_prompts ?? {},
+          fluencyGrades: session.fluency_grades ?? {},
           projectedAtsScore: session.ats_score ?? null,
           // Another run's numbers: the points keep their ids across runs.
           fixDeltas: {},
@@ -1576,6 +1583,7 @@ export const useTailoringStore = create<TailoringState>((set, get) => ({
   revertedBullets: [],
   bulletRationale: {},
   quantifyPrompts: {},
+  fluencyGrades: {},
   atsScoreBefore: null,
   projectedScoreStale: false,
   fixDeltas: {},
@@ -1617,6 +1625,7 @@ export const useTailoringStore = create<TailoringState>((set, get) => ({
   revertedBullets: [],
   bulletRationale: {},
   quantifyPrompts: {},
+  fluencyGrades: {},
   atsScoreBefore: null,
   projectedScoreStale: false,
   fixDeltas: {},

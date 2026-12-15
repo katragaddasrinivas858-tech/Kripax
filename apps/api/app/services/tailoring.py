@@ -20,7 +20,7 @@ import logging
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Awaitable, Callable, Literal
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.ai_budget import jd_for_model
@@ -38,6 +38,12 @@ from app.services.jd_requirements import JdRequirements, with_requirements
 from app.services.summary_writer import write_summary
 from app.services.skill_display import suggested_skill
 from app.services.ai_engine.base import AITruncatedError
+# Module-level, not function-local: fluency_grader reaches only
+# prose_patterns.py (stdlib-only) and ai_engine.base (stdlib-plus-pydantic
+# only, no app.* imports of its own) — never app.services.pdf / WeasyPrint —
+# so taking this on at import time doesn't drag the PDF renderer into this
+# module's hot path. Verified against the actual import chain, not assumed.
+from app.services.fluency_grader import grade_and_uplift, grade_fluency, author_band, target_for_resume, MATCH_FLOOR
 
 logger = logging.getLogger("app")
 
@@ -301,12 +307,14 @@ async def _write_in_parts(
     humanize_level: int,
     provider: "AIProvider",
     seniority_indicators: list[str] | None = None,
+    register_ceiling: float | None = None,
 ) -> "WriterOutput":
     """Agent 3 over the same parts at once; skills are never its to change."""
     parts = _plan_parts(indexed_resume)
     if len(parts) == 1:
         return await _agent3_write(plan, original_skills, humanize_level, provider,
-                                   seniority_indicators=seniority_indicators)
+                                   seniority_indicators=seniority_indicators,
+                                   register_ceiling=register_ceiling)
     outs = await asyncio.gather(*(
         _agent3_write(
             MappingPlan(
@@ -314,6 +322,7 @@ async def _write_in_parts(
                 plausible_skills_to_add=plan.plausible_skills_to_add,
             ),
             original_skills, humanize_level, provider, seniority_indicators=seniority_indicators,
+            register_ceiling=register_ceiling,
         )
         for ids in parts
     ))
@@ -636,6 +645,37 @@ def _bullet_lists(content: dict):
     for i, project in enumerate(content.get("projects") or []):
         if isinstance(project, dict):
             yield f"proj{i}", project
+
+
+def _original_points(content: dict) -> list[tuple[str, str]]:
+    """(bullet_id, text) for every rewritable bullet in *content* as the
+    candidate wrote it — before any ID-injection, planning or rewriting.
+
+    Built on _bullet_lists rather than its own walk of the résumé, so there
+    is exactly one place that knows the shape of "experience"/"projects".
+    bullet_id is assigned by the same rule _bullet_lists documents ("bullet
+    k's id is f'{stem}_b{k}'"), using each bullet's own position k in its
+    list — not the position among only the non-blank ones — which is also
+    exactly how _index_bullets numbers them. So a non-blank bullet gets the
+    identical id here and in _index_bullets; only blank/whitespace-only
+    bullets are absent here (skipped, see below) while _index_bullets still
+    gives them an id (it indexes everything, blank or not). That drift is
+    harmless rather than a bug to fix: these ids are only dict keys for one
+    grade_fluency() call whose output is immediately reduced to a single
+    mean (author_band), and they never reach storage, the UI, or Agent 3 —
+    unlike _index_bullets's ids, which do.
+
+    A bullet may be a plain string or {"text": ...}; read the same way
+    _guard_writer_output's `originals` dict is built, so both agree on what
+    counts as "the text" of a bullet.
+    """
+    points: list[tuple[str, str]] = []
+    for stem, holder in _bullet_lists(content):
+        for k, bullet in enumerate(holder.get("bullets") or []):
+            text = bullet.get("text", "") if isinstance(bullet, dict) else bullet
+            if isinstance(text, str) and text.strip():
+                points.append((f"{stem}_b{k}", text))
+    return points
 
 
 def _stem_path(stem: str) -> str:
@@ -1714,7 +1754,11 @@ to add, the rewrite should be no longer than what you started with.
 </rules>"""
 
 
-def _build_agent3_system(humanize_level: int, seniority_indicators: list[str] | None = None) -> str:
+def _build_agent3_system(
+    humanize_level: int,
+    seniority_indicators: list[str] | None = None,
+    register_ceiling: float | None = None,
+) -> str:
     tone = _humanize_tone(humanize_level)
 
     bullet_words = HARD_LIMITS["bullet_words"]
@@ -1722,6 +1766,32 @@ def _build_agent3_system(humanize_level: int, seniority_indicators: list[str] | 
     seniority_block = (
         json.dumps(seniority_indicators) if seniority_indicators else "(none extracted for this JD)"
     )
+    # Omitted entirely (not rendered as "None") when there is no ceiling —
+    # lift mode, or author grading failed open — so the rule never tells
+    # Agent 3 to write at a level that does not exist. Numbering of the two
+    # rules after it (PROJECT BULLETS, reasoning) shifts with it so there is
+    # never a gap: {project_num}/{reasoning_num} below, not hardcoded 14/15.
+    ceiling_rule = (
+        f"""14. REGISTER CEILING: the candidate's own résumé reads at roughly \
+band {register_ceiling:.1f} of 5 for English fluency. Do not write a sentence \
+more elaborate than the candidate would write themselves — no vocabulary they \
+did not use, no subordinate-clause stacking they did not use. A point that \
+reads more sophisticated than the rest of the résumé is a defect even when it \
+is good English, because it reads as though someone else wrote it.
+   NOT A LICENCE FOR WORSE GRAMMAR: this caps vocabulary and sentence shape \
+only. Every bullet is still one complete, grammatical, past-tense sentence; \
+matching a plainer register never means introducing an error, and never means \
+adding detail the original does not state — rule 2 still binds. BAD (plain \
+but ungrammatical): "Was fixing the login bug". GOOD (same facts, plainer, \
+correct): "Fixed the login bug."
+   NEVER OVERRIDES RULE 1: every phrase in target_jd_keywords_to_inject still \
+goes in VERBATIM even when it reads more elaborate than the candidate's own \
+prose — the planted keyword is the one thing allowed to exceed this ceiling.
+"""
+        if register_ceiling is not None else ""
+    )
+    project_num = 15 if register_ceiling is not None else 14
+    reasoning_num = project_num + 1
 
     return f"""\
 <system_role>
@@ -1831,10 +1901,10 @@ outcomes delivered through others; for executive roles, strategic outcomes. \
 If the signals are sparse, use a balanced technical-plus-impact framing — \
 and never claim scope the original does not show.
 13. TONE: {tone}
-14. PROJECT BULLETS: a bullet_id with "_p" ("exp0_p1_b2") belongs to a \
+{ceiling_rule}{project_num}. PROJECT BULLETS: a bullet_id with "_p" ("exp0_p1_b2") belongs to a \
 project inside a role. Keep that project's client, product and domain exactly \
 as they are, and name only the technologies that project or the résumé shows.
-15. reasoning: at most 15 words — name the duty evidenced and confirm nothing \
+{reasoning_num}. reasoning: at most 15 words — name the duty evidenced and confirm nothing \
 was added. Output ONLY valid JSON matching the schema.
 </rules>
 
@@ -1861,6 +1931,7 @@ async def _agent3_write(
     humanize_level: int,
     provider: AIProvider,
     seniority_indicators: list[str] | None = None,
+    register_ceiling: float | None = None,
 ) -> WriterOutput:
     """Rewrite every bullet in the plan, splitting the request if it overruns.
 
@@ -1881,6 +1952,7 @@ async def _agent3_write(
 
     out = await _agent3_call(
         mapping_plan, original_skills, humanize_level, provider, seniority_indicators,
+        register_ceiling,
     )
 
     # Rule 10 calls omitting a bullet the most common failure mode, and the
@@ -1900,6 +1972,7 @@ async def _agent3_write(
             MappingPlan(mapping_plan=dropped,
                         plausible_skills_to_add=mapping_plan.plausible_skills_to_add),
             original_skills, humanize_level, provider, seniority_indicators,
+            register_ceiling,
         )
         # One retry only. A second miss means the model will not answer for
         # these, and _apply_writer_output's fallback keeps their originals.
@@ -1930,6 +2003,7 @@ async def _agent3_call(
     humanize_level: int,
     provider: AIProvider,
     seniority_indicators: list[str] | None = None,
+    register_ceiling: float | None = None,
 ) -> WriterOutput:
     """One Agent 3 request, splitting the plan if the response overruns."""
     entries = mapping_plan.mapping_plan
@@ -1959,7 +2033,7 @@ async def _agent3_call(
         # OpenAIProvider._model_for). Every other pipeline call stays on the
         # budget model.
         return await provider.complete_structured(
-            _build_agent3_system(humanize_level, seniority_indicators),
+            _build_agent3_system(humanize_level, seniority_indicators, register_ceiling),
             json.dumps(payload),
             WriterOutput,
             model_tier="premium",
@@ -1985,6 +2059,7 @@ async def _agent3_call(
         for half in halves:
             part = await _agent3_call(
                 half, original_skills, humanize_level, provider, seniority_indicators,
+                register_ceiling,
             )
             rewritten.extend(part.rewritten_bullets)
         # Skills are never Agent 3's to change (its rule 11) and a split must
@@ -2608,6 +2683,16 @@ class TailoringResult:
     # {bullet_id: question} — asks the candidate for a number each still
     # unquantified bullet could carry. See RewrittenBullet.quantify_prompt.
     quantify_prompts: dict[str, str] = field(default_factory=dict)
+    # {"points": {bullet_id: PointGrade.as_dict()}, "polish": {...}} — the
+    # fluency-grading/uplift envelope from grade_and_uplift (see
+    # app/services/fluency_grader.py), persisted so the review screen and any
+    # later eval can see what each point graded before/after and whether a
+    # polish pass ran at all. Built where the pipeline calls grade_and_uplift,
+    # below; left {} rather than a populated-but-empty shape when grading
+    # failed outright (no points means nothing to show, not an envelope full
+    # of zeros masquerading as data). credits_charged/skipped inside "polish"
+    # start as placeholders the router overwrites — see that call site.
+    fluency_grades: dict = field(default_factory=dict)
     # The score the résumé had BEFORE this run. ats_score above is the after.
     # The pipeline always computed both (it logs "ats %d -> %d"); returning
     # the pair makes the lift measurable instead of only greppable.
@@ -2787,6 +2872,7 @@ async def run_tailoring_pipeline(
     priority_skills: list[str] | None = None,
     cached_jd_analysis: "JDAnalysis | None" = None,
     cached_semantic_verdicts: "dict[str, str] | None" = None,
+    approve_uplift: "Callable[[int], Awaitable[bool]] | None" = None,
 ) -> TailoringResult:
     """
     Full pipeline — the "Tailor Resume" step. Re-runs analyze_jd_match (cheap,
@@ -2820,12 +2906,56 @@ async def run_tailoring_pipeline(
     Pinning Agent 1 alone still left ats_score_before swinging up to 10 points
     between identical runs, because this second model call re-ran each time —
     which made controlled prompt A/Bs impossible. See evals/README.md.
+
+    approve_uplift — the caller's hook deciding whether to pay for the
+    fluency-polish pass (app/services/fluency_grader.py's grade_and_uplift).
+    Asked at most once, with the count of points that need uplifting, and
+    only when that count is non-zero — a résumé needing no polish never
+    triggers it at all. None (the default) means always proceed. This
+    pipeline forwards the callback and nothing more: it stays ignorant of
+    what a credit is or costs, same as the module it hands this straight to;
+    `db` above exists for exactly that reason and stays unused here too.
     """
-    analysis = await analyze_jd_match(
-        resume_content, jd_text, provider, company_name,
-        cached_jd_analysis=cached_jd_analysis,
-        cached_semantic_verdicts=cached_semantic_verdicts,
+    # The candidate's own fluency band has to exist before Agent 3 ever
+    # writes (a later step feeds it into the Agent 3 prompt, so the writer
+    # knows not to write above the candidate's own register), and Agent 3
+    # runs inside _map_and_write below — so this grading call has to be
+    # kicked off no later than here, not alongside Agents 2/3 themselves.
+    #
+    # analyze_jd_match is documented read-only ("doesn't touch the resume"
+    # — see its docstring above), so computing _original_points from
+    # resume_content before it runs is safe: there is no ordering
+    # constraint between the two, only a shared read of the same input.
+    # That means this can be gathered alongside analyze_jd_match instead of
+    # awaited in sequence — one extra "premium" call's worth of cost, but
+    # zero extra wall-clock latency, since the two run on the wire at once.
+    #
+    # fluency_grade_author (not the default "fluency_grade"): this is a
+    # second, distinct use of grade_fluency in the same pipeline — see
+    # Task D below — and Admin Analytics groups usage rows by call_name, so
+    # both ending up under the same name would hide which one a row is.
+    original_points = _original_points(resume_content)
+    analysis, author_grades = await asyncio.gather(
+        analyze_jd_match(
+            resume_content, jd_text, provider, company_name,
+            cached_jd_analysis=cached_jd_analysis,
+            cached_semantic_verdicts=cached_semantic_verdicts,
+        ),
+        grade_fluency(original_points, provider, call_name="fluency_grade_author"),
     )
+    # grade_fluency fails open (returns {} on any provider error), so a
+    # failed author grading leaves band None and target_for_resume(None) is
+    # LIFT_TARGET — exactly today's per-point behaviour, unchanged. A
+    # failure in this grading call must never fail a tailor.
+    band = author_band(original_points, author_grades)
+    resume_target = target_for_resume(band)
+    # Only in MATCH mode. A résumé whose author writes below MATCH_FLOOR is
+    # being LIFTED to LIFT_TARGET, so telling Agent 3 to write at that
+    # author's own (sub-floor) level would defeat the entire point — the
+    # uplift pass is what raises those, and Agent 3 should write as well as
+    # it always has. None therefore means "no ceiling": lift mode, or the
+    # author grading failed open.
+    register_ceiling = band if band is not None and band >= MATCH_FLOOR else None
 
     # ── assign bullet IDs, build indexed resume for Agent 2 ──────────────────
     indexed_resume, _ = _index_bullets(resume_content)
@@ -2849,6 +2979,7 @@ async def run_tailoring_pipeline(
         raw = await _write_in_parts(
             plan, indexed_resume, original_skills, humanize_level, provider,
             seniority_indicators=analysis.jd_analysis.seniority_indicators,
+            register_ceiling=register_ceiling,
         )
         return plan, raw
 
@@ -2879,6 +3010,39 @@ async def run_tailoring_pipeline(
     tailored_raw = _vary_opening_verbs(
         indexed_resume, tailored_raw, mapping_plan, analysis.jd_analysis,
     )
+    # Fluency grading/uplift runs here too, for the same reason the verb pass
+    # does: the uplift is ALSO LLM-authored text standing in for Agent 3's
+    # own words, so it must land BEFORE _guard_writer_output — anything later
+    # would hand the fact-lock a rewrite it never got a chance to check, and
+    # anything earlier (before the verb swap) would grade a point that a
+    # later swap then silently changes out from under the stored grade. This
+    # ordering is the one place a persisted grade is guaranteed to describe
+    # the text the user actually ends up seeing.
+    #
+    # keywords_by_id is built straight from mapping_plan rather than reused
+    # from bullet_rationale: bullet_rationale derives the identical list from
+    # the same target_jd_keywords_to_inject field, but isn't assembled until
+    # line ~3080 — long after this point in the pipeline — so there is
+    # nothing to reuse yet.
+    keywords_by_id = {
+        m.original_bullet_id: [k.strip() for k in (m.target_jd_keywords_to_inject or []) if k and k.strip()]
+        for m in mapping_plan.mapping_plan
+    }
+    # resume_target (from the candidate's own author_band, computed above)
+    # makes every point chase the SAME target instead of each one chasing
+    # half a point above its own grade — a point already reading at or
+    # above the candidate's own band is already_at_target and costs no
+    # rewrite, so this caps a point's fluency rather than flattening it.
+    uplifted_text, point_grades = await grade_and_uplift(
+        [(b.bullet_id, b.rewritten_text) for b in tailored_raw.rewritten_bullets],
+        provider, keywords_by_id, approve_uplift, resume_target,
+    )
+    # RewrittenBullet is a plain, unfrozen BaseModel — mutated in place rather
+    # than rebuilding WriterOutput, same as every other in-place patch this
+    # pipeline already does to Agent 3's output.
+    for b in tailored_raw.rewritten_bullets:
+        if b.bullet_id in uplifted_text:
+            b.rewritten_text = uplifted_text[b.bullet_id]
     guarded, reverted_bullets = _guard_writer_output(
         indexed_resume, tailored_raw, mapping_plan, analysis.jd_analysis,
     )
@@ -3185,6 +3349,59 @@ async def run_tailoring_pipeline(
                 suggested.append(skill)
                 seen.add(skill_key(skill))
 
+    # {} rather than an envelope shaped around nothing: point_grades is empty
+    # only when grade_fluency itself failed outright (grade_and_uplift fails
+    # open, never raises), and a dict full of zero-valued fields would read
+    # as "every point was checked and needed nothing" when the truth is
+    # "nothing was ever checked" — the same None-vs-0.0 distinction
+    # PointGrade's own docstring insists on, one level up.
+    fluency_grades: dict = {}
+    if point_grades:
+        # "needed" counts points that actually entered the uplift batch —
+        # i.e. every outcome except the three that mean "never attempted"
+        # (already_at_target, no_headroom, not_graded). Read straight off
+        # the outcomes grade_and_uplift already assigned rather than
+        # re-deriving the grade<target/NO_HEADROOM_AT logic a second time
+        # here.
+        needed = sum(
+            1 for pg in point_grades.values()
+            if pg.outcome not in ("already_at_target", "no_headroom", "not_graded")
+        )
+        fluency_grades = {
+            "points": {bid: pg.as_dict() for bid, pg in point_grades.items()},
+            "polish": {
+                "needed": needed,
+                # This module stays ignorant of credits (same reason
+                # grade_and_uplift's own docstring gives for taking a
+                # callback instead of a price): only the router, which
+                # actually ran approve_uplift and knows what it charged,
+                # can fill these in. It overwrites both after this pipeline
+                # returns.
+                "credits_charged": 0,
+                "skipped": "",
+                # The candidate's own English level, and the single target
+                # every point was written and uplifted to. "mode" is the
+                # one-word answer to "what did this run actually do":
+                # "match" when the author already writes at or above
+                # MATCH_FLOOR and every point was capped at their own band,
+                # "lift" when the résumé graded below the floor (or the
+                # author grading failed open) and every point was raised to
+                # LIFT_TARGET instead. Derived from register_ceiling rather
+                # than re-testing band against MATCH_FLOOR here, so the mode
+                # recorded can never disagree with the ceiling Agent 3 was
+                # actually given.
+                #
+                # author_band stays None when the author grading returned
+                # nothing usable — never 0.0, which on this scale means
+                # "judged, and found unintelligible", a different fact that
+                # must not collapse into "never judged" (the same
+                # None-vs-0.0 rule PointGrade's docstring sets out).
+                "author_band": band,
+                "resume_target": resume_target,
+                "mode": "match" if register_ceiling is not None else "lift",
+            },
+        }
+
     return TailoringResult(
         tailored_content=tailored_content,
         matched_skills=post.matched_skills,
@@ -3198,6 +3415,7 @@ async def run_tailoring_pipeline(
         reverted_bullets=reverted_bullets,
         bullet_rationale=bullet_rationale,
         quantify_prompts=quantify_prompts,
+        fluency_grades=fluency_grades,
         ats_score_before=analysis.ats_score,
         jd_analysis=analysis.jd_analysis,
         # Everything project-score needs to re-score this run: the verdicts,

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi } from "vitest";
 import { cleanup, render, screen, fireEvent, within } from "@testing-library/react";
-import { PointsLedger, numberQuestion } from "@/components/studio/review/PointsLedger";
+import { PointsLedger, numberQuestion, polishModeLine } from "@/components/studio/review/PointsLedger";
 import type { AtsFix, PointTarget } from "@/lib/api-client";
 import type { BulletChange } from "@/stores/tailoring-store";
 
@@ -522,6 +522,23 @@ describe("PointsLedger asks for the real figure on the card", () => {
     expect(numberQuestion("Built services.", {}, "k")).toBeUndefined();
     expect(numberQuestion("Built services.", { k: "  " }, "k")).toBeUndefined();
   });
+
+  // A session tailored before match/lift shipped carries `polish` without
+  // author_band/resume_target/mode. It must render exactly as it always
+  // has: the credit receipt, and nothing else about fluency.
+  it("renders only the credit receipt for a pre-change session's polish", () => {
+    setup({ polish: { needed: 2, credits_charged: 1, skipped: "" } });
+    expect(screen.getByTestId("fluency-polish-summary").textContent).toMatch(/Polished 2 points/);
+    expect(screen.queryByTestId("fluency-polish-mode")).toBeNull();
+  });
+
+  it("names the run's match/lift mode beside the credit receipt", () => {
+    setup({ polish: { needed: 2, credits_charged: 1, skipped: "", mode: "match", author_band: 4.1 } });
+    expect(screen.getByTestId("fluency-polish-summary")).toBeTruthy();
+    expect(screen.getByTestId("fluency-polish-mode").textContent).toBe(
+      "Matched to your own English (band 4.1 of 5).",
+    );
+  });
 });
 
 describe("PointsLedger — Not changed", () => {
@@ -575,5 +592,30 @@ describe("PointsLedger — Not changed", () => {
   it("disables the tab when every bullet was changed", () => {
     setup();
     expect((screen.getByRole("button", { name: /^not changed/i }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("polishModeLine", () => {
+  it("names the author's own band when every point was matched to it", () => {
+    expect(polishModeLine("match", 4.1)).toBe("Matched to your own English (band 4.1 of 5).");
+  });
+
+  it("names the author's own band when every point was lifted off it", () => {
+    expect(polishModeLine("lift", 2.4)).toBe("Your résumé graded 2.4 of 5 - every point was raised to 3.5.");
+  });
+
+  it("never invents a band when lift ran with no author grade", () => {
+    const line = polishModeLine("lift", null);
+    expect(line).toBe("Every point was raised to a minimum standard of English.");
+    expect(line).not.toMatch(/null/i);
+    expect(line).not.toMatch(/\b0\b/);
+  });
+
+  it("also avoids inventing a band when lift's authorBand is simply undefined", () => {
+    expect(polishModeLine("lift", undefined)).toBe("Every point was raised to a minimum standard of English.");
+  });
+
+  it("renders nothing for a pre-change session with no mode", () => {
+    expect(polishModeLine(undefined, null)).toBeNull();
   });
 });

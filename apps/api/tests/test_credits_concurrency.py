@@ -150,3 +150,59 @@ async def test_an_inactive_subscription_is_refused(Session):
     await _seed(Session, user, remaining=50, status="past_due")
     assert await _spend(Session, user, "tailor") == 402
     assert await _balance(Session, user) == 50
+
+
+async def _spend_extra(Session, user_id, amount, action):
+    async with Session() as s:
+        taken = await credits.spend_extra_credits(s, user_id, amount, action)
+        await s.commit()
+        return taken
+
+
+async def test_a_base_spend_and_a_surcharge_racing_cannot_overdraw(Session, lockstep):
+    """Just enough for the base tailor cost plus a 2-credit surcharge: both
+    must land, never overdrawing past zero."""
+    user = uuid.uuid4()
+    cost = credits.CREDIT_COSTS["tailor"]
+    await _seed(Session, user, remaining=cost + 2)
+
+    async def base():
+        return await _spend(Session, user, "tailor")
+
+    async def extra():
+        return await _spend_extra(Session, user, 2, "tailor")
+
+    lockstep(2)
+    results = await asyncio.gather(base(), extra())
+    assert results == ["ok", True], results
+    assert await _balance(Session, user) == 0
+
+
+async def test_a_surcharge_racing_a_balance_emptying_spend_is_refused(Session, lockstep):
+    """Only enough for the base cost plus a bit, not enough for both: exactly
+    one of the two atomic UPDATEs can win the row, whichever gets there
+    first — the loser must come back cleanly refused (402 / False), and the
+    balance must never go negative either way."""
+    user = uuid.uuid4()
+    cost = credits.CREDIT_COSTS["tailor"]
+    await _seed(Session, user, remaining=cost)
+
+    async def base():
+        return await _spend(Session, user, "tailor")
+
+    async def extra():
+        return await _spend_extra(Session, user, 3, "tailor")
+
+    lockstep(2)
+    base_result, extra_result = await asyncio.gather(base(), extra())
+    balance = await _balance(Session, user)
+    assert balance >= 0
+    if base_result == "ok":
+        # The base spend took all of it first; nothing left for the extra.
+        assert extra_result is False
+        assert balance == 0
+    else:
+        # The extra took its 3 first; too little left for the base spend.
+        assert base_result == 402
+        assert extra_result is True
+        assert balance == cost - 3

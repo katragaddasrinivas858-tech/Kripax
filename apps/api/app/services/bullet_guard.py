@@ -45,6 +45,10 @@ def _word_count(text: str) -> int:
     return len(_WORD_RE.findall(text or ""))
 
 
+# Public name for callers outside the fact-lock (services/fluency_grader.py).
+word_count = _word_count
+
+
 # A closing purpose or benefit clause: ", ensuring consistency", "to improve
 # compliance", "that supported campaign goals". When the original states no
 # such purpose, the clause is invented padding — flagged for the candidate.

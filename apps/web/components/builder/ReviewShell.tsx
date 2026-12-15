@@ -18,7 +18,9 @@ import {
   clearDecisions,
   countPointsOn,
   unconfirmedAi,
+  fluencyNoteFor,
   type PointBusy,
+  type FluencyNote,
 } from "@/components/studio/review/PointsLedger";
 import { formatScore, signedScore } from "@/components/studio/review/ScoreRail";
 import { bestAiPicks, impactTiers, strongestFirst } from "@/lib/point-impact";
@@ -105,6 +107,7 @@ export function ReviewShell({
   const [autoSelectAsk, setAutoSelectAsk] = useState<null | { skills: SkillCandidate[]; picked: string[] }>(null);
   const humanizeLevel = useTailoringStore((s) => s.humanizeLevel);
   const quantifyPrompts = useTailoringStore((s) => s.quantifyPrompts);
+  const fluencyGrades = useTailoringStore((s) => s.fluencyGrades);
   // Subscribed, not read via getState(): SourcePanel creates the JD row and
   // sets jdId, and this must re-render when it does.
   const jdText = useTailoringStore((s) => s.jdText);
@@ -189,6 +192,17 @@ export function ReviewShell({
     const carded = new Set(bulletChanges.map((c) => c.key));
     return numberGaps(finalBullets, quantifyPrompts).filter((g) => !carded.has(g.key));
   }, [finalBullets, quantifyPrompts, bulletChanges]);
+  // Per-point fluency notes for PointsLedger, derived from the run's
+  // fluency_grades envelope - {} on sessions tailored before it shipped, so
+  // this is {} too and every card below renders exactly as it did before.
+  const fluencyNotes = useMemo(() => {
+    const out: Record<string, FluencyNote> = {};
+    for (const [key, grade] of Object.entries(fluencyGrades.points ?? {})) {
+      const note = fluencyNoteFor(grade);
+      if (note) out[key] = note;
+    }
+    return out;
+  }, [fluencyGrades]);
 
   function handleSaveOwnBullet(key: string, text: string) {
     // The user's own words: kept, switched on, and no longer flagged.
@@ -558,6 +572,8 @@ export function ReviewShell({
                     busy={bulletLoading}
                     rewriteErrors={rewriteErrors}
                     revertedReasons={rewriteReverted}
+                    fluencyNotes={fluencyNotes}
+                    polish={fluencyGrades.polish}
                     questions={quantifyPrompts}
                     fixBusy={fixBusy}
                     fixErrors={fixErrors}
